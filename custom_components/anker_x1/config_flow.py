@@ -18,17 +18,30 @@ from homeassistant.const import CONF_HOST, CONF_PORT, CONF_SCAN_INTERVAL
 from homeassistant.core import HomeAssistant, callback
 
 from .const import (
+    CONF_HISTORY_DAYS,
     CONF_PV_CONNECTED,
+    CONF_RESTORE_WORK_MODE,
     CONF_SLAVE,
+    DEFAULT_HISTORY_DAYS,
     DEFAULT_PORT,
     DEFAULT_PV_CONNECTED,
+    DEFAULT_RESTORE_WORK_MODE,
     DEFAULT_SCAN_INTERVAL,
     DEFAULT_SLAVE,
     DOMAIN,
+    MAX_HISTORY_DAYS,
     MAX_SCAN_INTERVAL,
     MIN_SCAN_INTERVAL,
+    WORK_MODE,
+    WORK_MODE_VPP,
+    valid_restore_work_mode,
 )
-from .modbus_client import decode_string_lowbyte, read_optional, unit_kwarg_name
+from .modbus_client import (
+    decode_serial,
+    decode_string_lowbyte,
+    read_optional,
+    unit_kwarg_name,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -68,14 +81,14 @@ async def _validate_connection(
         if identity.registers is not None:
             model = decode_string_lowbyte(identity.registers[0:10])
 
-        # Serial 10750–10757. Preferred over 10100 so that unique_id stays
+        # Serial 10750–10759. Preferred over 10100 so that unique_id stays
         # stable for installs already identified by it.
         serial_result = await read_optional(
-            client.read_input_registers, 10750, count=8, **unit
+            client.read_input_registers, 10750, count=10, **unit
         )
         serial = ""
         if serial_result.registers is not None:
-            serial = decode_string_lowbyte(serial_result.registers)
+            serial = decode_serial(serial_result.registers)
         if not serial and identity.registers is not None:
             serial = decode_string_lowbyte(identity.registers[10:22])
 
@@ -142,7 +155,10 @@ class AnkerX1OptionsFlow(OptionsFlow):
     ) -> ConfigFlowResult:
         """Manage the integration options."""
         if user_input is not None:
-            return self.async_create_entry(data=user_input)
+            data = dict(user_input)
+            if CONF_RESTORE_WORK_MODE in data:
+                data[CONF_RESTORE_WORK_MODE] = int(data[CONF_RESTORE_WORK_MODE])
+            return self.async_create_entry(data=data)
 
         current_interval = self.config_entry.options.get(
             CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL
@@ -150,13 +166,34 @@ class AnkerX1OptionsFlow(OptionsFlow):
         current_pv = self.config_entry.options.get(
             CONF_PV_CONNECTED, DEFAULT_PV_CONNECTED
         )
+        # Stored as the mode code; offered as "<code> - <label>" strings because
+        # selectors and vol.In work on strings.
+        restore_choices = {
+            str(k): f"{k} - {v}" for k, v in WORK_MODE.items() if k != WORK_MODE_VPP
+        }
+        current_restore = str(
+            valid_restore_work_mode(
+                self.config_entry.options.get(
+                    CONF_RESTORE_WORK_MODE, DEFAULT_RESTORE_WORK_MODE
+                )
+            )
+        )
+        current_history = self.config_entry.options.get(
+            CONF_HISTORY_DAYS, DEFAULT_HISTORY_DAYS
+        )
         options_schema = vol.Schema(
             {
                 vol.Required(CONF_SCAN_INTERVAL, default=current_interval): vol.All(
-                    vol.Coerce(int),
+                    vol.Coerce(float),
                     vol.Range(min=MIN_SCAN_INTERVAL, max=MAX_SCAN_INTERVAL),
                 ),
+                vol.Required(CONF_HISTORY_DAYS, default=current_history): vol.All(
+                    vol.Coerce(int), vol.Range(min=0, max=MAX_HISTORY_DAYS)
+                ),
                 vol.Required(CONF_PV_CONNECTED, default=current_pv): bool,
+                vol.Required(
+                    CONF_RESTORE_WORK_MODE, default=current_restore
+                ): vol.In(restore_choices),
             }
         )
 

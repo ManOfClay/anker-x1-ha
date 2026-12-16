@@ -4,15 +4,16 @@
 [![Validate](https://github.com/ManOfClay/anker-x1-ha/actions/workflows/validate.yml/badge.svg?branch=main)](https://github.com/ManOfClay/anker-x1-ha/actions/workflows/validate.yml)
 [![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-ffdd00?logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/afewyards)
 
-> **Fork** of [afewyards/anker-x1-ha](https://github.com/afewyards/anker-x1-ha).
-> Adds `PV3rd Party Power` (register 10004) and holds the last good inverter
-> temperature over the firmware's 0-reads.
+> **Fork** of [afewyards/anker-x1-ha](https://github.com/afewyards/anker-x1-ha),
+> kept as close to upstream as possible. It only adds `PV3rd Party Power`
+> (register 10004) and holds the last good inverter temperature over the
+> firmware's 0-reads.
 > Issues with the integration itself belong upstream — please report them
 > [there](https://github.com/afewyards/anker-x1-ha/issues).
 >
-> **Versions** read `<upstream release>.<fork revision>`: `0.5.2.1` is the first
-> fork release on top of upstream **v0.5.2**, and upstream's next release
-> supersedes it as `0.5.3.x`. So the number always says which upstream state is
+> **Versions** read `<upstream release>.<fork revision>`: `0.9.1.1` is the first
+> fork release on top of upstream **v0.9.1**, and upstream's next release
+> supersedes it as `0.9.2.x`. So the number always says which upstream state is
 > inside. HACS treats each one as an update — unlike `+fork.N` build metadata,
 > which SemVer ignores when comparing.
 
@@ -70,7 +71,7 @@ directory and restart, then add the integration as in step 4 above.
 
 All entities live under one **Anker X1** device. The identifiers below are the
 integration's internal keys — the entity's HA name (and hence its `entity_id`)
-can differ, e.g. `grid_bought_total` shows as *Grid Bought Today*. Several
+can differ, e.g. `grid_bought_total` shows as *Grid Bought*. Several
 entities are marked **Diagnostic** and hidden by default; show them from the
 device page.
 
@@ -84,10 +85,10 @@ device page.
 | `pv_power` | gross DC PV = `pv1_power` + `pv2_power` (0 with no DC PV) |
 | `usable_pv_power` | inverter's post-MPPT harvested PV total; ≤ `pv_power` at low irradiance |
 | `pv1_power` / `pv2_power` | per-string DC power (V × I) |
-| `third_party_pv_power` | shows as *PV3rd Party Power* — PV from a second array the X1 doesn't own, reported from the meter/CT (reg 10004); 0 without one |
 | `backup_power` | EPS / backup-port load |
 | `meter_total_power` | external CHINT meter total (only if a meter is wired) |
-| `rechargeable_power` / `dischargeable_power` | live charge/discharge headroom (diagnostic) |
+| `meter_voltage_a/b/c`, `meter_current_a/b/c`, `meter_power_a/b/c`, `meter_power_factor`, `meter_frequency` | per-phase external meter readings (disabled by default). Voltage is reported in 0.1 V on fw 1.0.16.1 and in 1 V on 1.0.19.16; the integration handles both |
+| `rechargeable_power` / `dischargeable_power` | live charge/discharge headroom (diagnostic). In VPP mode these follow the current command, so they are not used to limit the setpoint |
 | `inverter_loss` | derived conversion loss (diagnostic — see below) |
 
 ### Sensors — battery, energy, status
@@ -99,29 +100,30 @@ device page.
 | `battery_module_count` | — | installed 5 kWh modules (diagnostic) |
 | `battery_nominal_capacity` | kWh | `battery_module_count` × 5 kWh (diagnostic) |
 | `inverter_temperature` | °C | diagnostic |
-| `battery_charge_energy` / `battery_discharge_energy` | kWh | **daily**, read natively (regs 10020 / 10260) — resets on the device's own clock |
-| `load_energy_today` | kWh | **daily** house consumption energy (reg 10024) |
+| `battery_charge_energy` / `battery_discharge_energy` | kWh | **daily, resets at local midnight** (derived) |
 | `battery_charge_total` / `battery_discharge_total` | kWh | **lifetime** |
 | `pv_energy_today` / `pv_energy_total` | kWh | daily / lifetime |
-| `grid_bought_total` / `grid_fed_in_total` | kWh | **daily** device counters (named *Grid Bought/Fed-in Today*) |
+| `grid_bought_total` / `grid_fed_in_total` | kWh | device counters (*Grid Bought/Fed-in*): **daily** on some firmware (seen on 1.0.16.1), **lifetime** on others (seen on 1.0.19.16). Both work as Energy dashboard grid sources (`total_increasing`) |
+| `grid_bought_energy` / `grid_fed_in_energy` | kWh | daily, reset at local midnight, on any firmware |
 | `plant_status` / `battery_status` | — | text enum |
 | `output_mode` | — | wiring topology (L/N vs three-phase) — diagnostic |
 | `meter_comm_status` | — | external meter link state — diagnostic |
-| `rated_power` / `max_active_power` | W | nameplate Pn and regulation ceiling (regs 10124 / 10126) — diagnostic |
 | `model` / `serial` | — | diagnostic |
 
 > **PV, meter and pack-voltage sensors** appear on every install but only carry
 > real values when the corresponding hardware is present and detected. With no
 > DC PV they read 0 (see the **PV connected** option); with no external CHINT
-> meter the `meter_*` sensors stay unavailable.
+> meter the `meter_*` sensors stay unavailable. The per-phase meter voltage,
+> current, power, power factor and frequency sensors are disabled by default
+> (1 s polling would bloat the recorder); enable them in the entity settings.
 
 ### Controls
 
 | Entity | What it does |
 | --- | --- |
 | `switch` **Modbus Control** | ON hands the battery to HA (VPP mode); OFF returns it to the app |
-| `number` **Battery Setpoint** | − = charge, + = discharge, 0 = idle; range follows the inverter's live limits |
-| `select` **Work Mode** | Self-consumption / Time-of-Use / Backup-only / VPP/3rd-party / User-defined / Socket-aggregation / App-managed |
+| `number` **Battery Setpoint** | − = charge, + = discharge, 0 = idle; range is the inverter's rated / max active power (12 kW both ways on an X1-H12K-T) |
+| `select` **Work Mode** | Self-consumption / Time-of-Use / Backup-only / VPP/3rd-party / User-defined / Socket-aggregation / Dynamic Tariff (app) / App-managed. Selecting Dynamic Tariff writes 16 but does not start the app's Dynamic Tariff schedule; only the app does that |
 
 ## Home Assistant Energy dashboard
 
@@ -137,31 +139,10 @@ dashboard fields to these sensors:
 | **Battery systems** → *energy going in to the battery* | `battery_charge_total` |
 | **Battery systems** → *energy coming out of the battery* | `battery_discharge_total` |
 
-The battery and solar fields use the **lifetime `*_total`** sensors — the
-Energy dashboard buckets them into hours/days itself. The **grid** sensors
-(`grid_bought_total` / `grid_fed_in_total`) are the device's own **daily**
-counters despite the `_total` in their key; that's still fine here — the Energy
-dashboard's `total_increasing` handling detects the daily reset and keeps the
-running total correct. The daily `battery_charge_energy` /
-`battery_discharge_energy` / `load_energy_today` sensors are for cards and
-automations, not this dashboard.
-
-> **Only two registers on the device are genuine lifetime counters:** 10018
-> (`pv_energy_total`) and 10022 (`battery_charge_total`). Everything the spec
-> labels *Total Purchased / Feed-in / Load Consumption Energy* (10026, 10030,
-> 10034) resets at midnight along with its *Daily* twin — ground-truthed on
-> fw 1.0.16.1 across the 00:00:48 rollover, where 10030 went 0.30 → 0.00 and
-> 10034 69.67 → 0.00 while 10018 and 10022 held. The spec's *Daily* variants
-> (10028/10032) carry bit-identical values, so they are deliberately not
-> decoded. `battery_discharge_total` is a real lifetime counter, but it comes
-> from 10264 in a different block, not from this table.
-
-> **Have an external CHINT meter?** It offers no alternative for the grid
-> fields. Its energy and reactive-power registers (10646/10656/10664) still sit
-> inside the meter block the integration reads, but are no longer decoded into
-> sensors: the three of them wrote ~1.3 M recorder rows per 10 days (~230 MB) on
-> a live install with no dashboard using them. Use the X1's own daily counters
-> above; `meter_total_power` remains for live monitoring.
+All fields use the `*_total` sensors — the Energy dashboard
+buckets them into hours/days itself and handles a counter that resets daily. The derived daily `grid_bought_energy` /
+`grid_fed_in_energy` and `battery_charge_energy` / `battery_discharge_energy`
+sensors are for cards and automations, not this dashboard.
 
 When you add the battery, HA also offers an optional **Type of power
 measurement** step for live monitoring. Choose **Standard** and set:
@@ -184,6 +165,10 @@ are what actually drive the dashboard.
 
 ## Control
 
+The control entities (Modbus Control, Battery Setpoint, Work Mode and the
+export/import limits) write to the inverter, so they are **disabled by default**.
+Enable the ones you need under the device's entity list.
+
 The X1 only obeys external power commands once it's handed to Modbus, so control
 is a two-step sequence the integration performs for you:
 
@@ -191,10 +176,20 @@ is a two-step sequence the integration performs for you:
   the setpoint.
 - **Battery Setpoint** → writes signed watts to `10071`: **negative = charge**,
   **positive = discharge**, **0 = idle**. Only honored while Modbus Control is
-  ON. Clamped to the inverter's **live** charge/discharge limits (reg
-  10036/10038), which default to −6 kW / +6.6 kW when a limit read is missing.
-- **Modbus Control OFF** → writes `10071 = 0` then `10064 = 20`, returning
-  control to the Anker app.
+  ON. Clamped to the inverter's rated power (charge, `10124`) and max active power
+  (discharge, `10126`); the battery applies its own limits on top. The live
+  headroom registers 10036/10038 are not used: in VPP mode they follow the
+  current command (40 W while idle at 0 W).
+- **Modbus Control OFF** → writes `10071 = 0` then `10064 = ` the **restore work
+  mode** option (default `20`, App-managed; VPP is not offered).
+
+> **Hand-back is not a return to the app's schedule (fw 1.0.19.16).** After a
+> Modbus takeover the Anker app shows **Self-consumption**, and writing `16`
+> (what the unit reports under Dynamic Tariff Mode) or `20` to `10064` did not
+> bring the Dynamic Tariff schedule back — only selecting it in the app did.
+> `10064` kept reading 16/20 throughout, so it can't tell you which mode is
+> really active. If you want a predictable fallback, set the restore option to
+> `0` (Self-consumption), which is what the unit effectively does anyway.
 
 Selecting **VPP/3rd-party** on the Work Mode select is equivalent to turning
 Modbus Control ON; any other mode hands the battery back to that mode's logic.
@@ -202,7 +197,16 @@ Modbus Control ON; any other mode hands the battery back to that mode's logic.
 **Watchdog:** the inverter has a comms watchdog (register `10080`) that reverts
 it to self-consumption if the Modbus master goes quiet — a dead-man's switch, so
 a crash or removal can't leave the battery stuck on a stale command. HA's 1 s
-polling keeps the link alive.
+polling keeps the link alive. Set the timeout with the `anker_x1.set_watchdog`
+action (`seconds: 30–3600`); the current value is shown by the **Comms Watchdog**
+diagnostic sensor.
+
+**Read-back:** the diagnostic sensors **Work Mode State**
+(`10064`), **Battery Setpoint Readback** (`10071`), **Comms Watchdog** (`10080`)
+and **Last Successful Poll** (disabled by default) let an automation verify that
+a write landed and that the link is fresh, without enabling the control
+entities. On AC-coupled units `battery_power` under-reports while charging, so
+verify a setpoint against the read-back, not against the measured power.
 
 At very low SOC the BMS sits in Standby and won't discharge regardless of
 command.
@@ -211,10 +215,10 @@ command.
 
 - **`charge_power` / `discharge_power`** — the signed `battery_power` split into
   two unsigned sensors (handy for the Energy dashboard and automations).
-- **`battery_charge_energy` / `battery_discharge_energy`** — daily energy, read
-  natively from regs 10020 and 10260. These used to be derived from the lifetime
-  totals because the device's own daily registers were believed not to reset;
-  they do, on the device's own clock, so the derivation is gone.
+- **`battery_charge_energy` / `battery_discharge_energy`** — true daily energy.
+  The device's own "daily" registers don't reset on this firmware, so these are
+  derived from the **lifetime totals** and reset at local midnight (the baseline
+  is persisted across restarts and re-based if HA was off over midnight).
 - **`pv_power` vs `usable_pv_power`** — `pv_power` is the *gross* sum of the two
   DC strings (V × I per string). `usable_pv_power` is the inverter's own
   post-MPPT harvested total (reg 10183); it reads lower than the gross sum at
@@ -250,10 +254,11 @@ instead.
   order** (low word first) and strings are **low-byte-first** within each
   register. The embedded SunSpec bank (10698+ / 40000+) uses the opposite,
   standard **big-word-first** order and is not touched by this integration.
-- Gains: voltage ÷10, current ÷100, frequency ÷100, temperature ÷10. **All
-  energy accumulators are ÷100** on this firmware (PV, battery charge/discharge,
-  and grid bought/fed-in) — the official spec's "gain 10" column is wrong for
-  the energy registers (ground-truthed 2026-07-09: raw 666 = 6.66 kWh).
+- Gains: voltage ÷10, current ÷100, frequency ÷100, temperature ÷10. **Energy
+  accumulators** (PV, battery charge/discharge, grid bought/fed-in) are ÷100 on
+  firmware 1.0.16.1 / 1.0.17.8 / 1.0.19.16 and ÷10 on 1.0.18.x (the latter
+  matches the official spec); the integration picks the gain from the firmware
+  version.
 - `battery_nominal_capacity` is `battery_module_count` (reg 10249) × 5 kWh, the
   per-module size of every Anker SOLIX X1 pack.
 - pymodbus renamed the per-call `slave=` kwarg to `device_id=` in 3.10; the
@@ -266,7 +271,9 @@ Devices & Services → Anker SOLIX X1 → Configure**:
 
 | Option | Default | Notes |
 | --- | --- | --- |
-| **Poll interval (seconds)** | 1 | How often to query the inverter over Modbus TCP (1–600 s). |
+| **Poll interval (seconds)** | 1 | How often to query the inverter over Modbus TCP (0.25–600 s). Fractional values are fine; the control, identity and lifetime-total registers are re-read every 10 s and after any write. |
+| **Days of sensor history to keep** | 2 | Every night at 04:30 the integration deletes recorder states older than this for the high-rate power, meter and inverter sensors and the battery setpoint only (1 s polling otherwise piles up millions of rows over HA's 10-day default). Other entities keep their normal history. `0` turns it off. Long-term statistics and the Energy dashboard are unaffected. |
+| **Work mode when Modbus Control is switched off** | 20 (App-managed) | Written to `10064` when Modbus Control goes OFF. It does not restore an app schedule such as Dynamic Tariff (see [Control](#control)); 0 (Self-consumption) gives a predictable fallback. |
 | **PV connected** | On | Turn **off** if your X1 has no DC PV strings attached. Some firmware builds misattribute grid overflow to the PV registers (phantom solar), and the per-string registers hold garbage. When disabled, `pv_power`, `usable_pv_power`, `pv1_power`, `pv2_power`, `pv_energy_today`, and `pv_energy_total` are forced to 0; the sensor entities stay visible, and the loss/charge math switches to the AC-coupled branch. |
 
 ## Troubleshooting

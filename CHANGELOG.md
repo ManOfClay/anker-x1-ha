@@ -1,6 +1,138 @@
 # CHANGELOG
 
 
+## v0.9.1 (2026-12-14)
+
+### Bug Fixes
+
+- **serial**: Find the serial on firmware 1.0.18
+  ([`79bed61`](https://github.com/afewyards/anker-x1-ha/commit/79bed61352e80822394f56eb0e5ccebfd9f1a5da))
+
+Firmware 1.0.18.8 moved the serial two registers up, from 10750 to 10752, so we decoded an empty
+  string and the device fell back to its host:port identifier. We now read ten registers and skip
+  the leading empty ones, which works on both layouts.
+
+
+## v0.9.0 (2026-11-18)
+
+### Features
+
+- **polling**: Poll live registers faster than the slow ones
+  ([`2c43a2b`](https://github.com/afewyards/anker-x1-ha/commit/2c43a2b73554199e55d38e5602f3fa31a863c1ba))
+
+Read the power, PV, backup and meter blocks every poll and the identity, control, lifetime-total and
+  pack-voltage blocks at most every 10 s, or on the poll after a write or reconnect. The poll
+  interval now accepts fractions down to 0.25 s; the default stays 1 s.
+
+
+## v0.8.1 (2026-11-17)
+
+### Bug Fixes
+
+- **sensor**: Scale energy counters by firmware version
+  ([`7ef48db`](https://github.com/afewyards/anker-x1-ha/commit/7ef48db0475a72432b416ddeefce9ae981bf0b56))
+
+Firmware 1.0.18.x reports the energy accumulators in 0.1 kWh counts, so every energy sensor read 10x
+  too low. Pick the gain from the firmware version and re-read that version on each poll so an OTA
+  update is picked up without a restart.
+
+Closes #9
+
+
+## v0.8.0 (2026-11-05)
+
+### Features
+
+- **recorder**: Trim 1 Hz sensor history to history_days
+  ([`7ba97a6`](https://github.com/afewyards/anker-x1-ha/commit/7ba97a615259891ecc5b73daa33c7319003e0fce))
+
+The 1 s poll writes the meter, inverter and power sensors and the battery setpoint about once a
+  second, roughly 10M recorder rows per 10-day purge window. A daily 04:30 recorder.purge_entities
+  call now keeps history_days of history for just those entities (new option, default 2, 0 = off).
+  Live state, long-term statistics and the Energy dashboard are unaffected.
+
+Existing installs get the default of 2 on upgrade, so their state history for these entities older
+  than 2 days is removed at the first 04:30 run.
+
+
+## v0.7.0 (2026-10-19)
+
+### Bug Fixes
+
+- **control**: Take setpoint bounds from the nameplate registers
+  ([`a4525f3`](https://github.com/afewyards/anker-x1-ha/commit/a4525f352fbf8d866ceb340e43bfc02fe71ce0d5))
+
+The fixed 6000/6600 W bounds capped 12 kW units at half their power. The Battery Setpoint range and
+  clamp now come from 10124 (rated) and 10126 (max active power), read every poll in Block B, with
+  the constants as fallback.
+
+- restore work mode: drop VPP from the choices (it left the battery idle at 0 W) and fall back to 20
+  when the stored value is unusable instead of failing setup - set_watchdog: reject a timeout at or
+  below twice the poll interval and report write failures as HomeAssistantError - disable Last
+  Successful Poll by default, it changes every poll - drop Work Mode Code, a duplicate of Work Mode
+  State - drop source-string tests that broke on reformatting
+
+### Features
+
+- **sensor**: Expose meter readings and daily grid energy
+  ([`b9990e7`](https://github.com/afewyards/anker-x1-ha/commit/b9990e780c47359b27e501ee480495eb1c4000b1))
+
+- name 10030/10034 "Grid Bought" / "Grid Fed-in": they reset at midnight on fw 1.0.16.1 but are
+  lifetime totals on 1.0.19.16, so "Today" was wrong for newer firmware and "Total" would be wrong
+  for older - add grid_bought_energy / grid_fed_in_energy, derived like the daily battery sensors,
+  which reset at local midnight on either firmware - expose meter voltage, current and power per
+  phase, power factor and frequency, disabled by default to keep the recorder small at 1 s polls -
+  detect the meter voltage unit: 0.1 V on 1.0.16.1, 1 V on 1.0.19.16 - drop README references to the
+  removed meter energy/reactive sensors
+
+Fixes #5 Refs #7
+
+
+## v0.6.0 (2026-10-19)
+
+### Bug Fixes
+
+- Setpoint range and clamp use fixed bounds, not the live headroom registers
+  ([`82bbbca`](https://github.com/afewyards/anker-x1-ha/commit/82bbbca2b614bf8e3c78aab9d6ff84829335eadd))
+
+In VPP mode 10036/10038 follow the current command: with the setpoint at 0 W, 10036 read 40 W (5000
+  W just before, in Dynamic Tariff Mode). The slider's min became -40 W, so a -1000 W charge
+  setpoint was rejected as out_of_range and the coordinator would have clamped it to -40 W anyway.
+  The range and the clamp are now the fixed MAX_CHARGE_W / MAX_DISCHARGE_W; the BMS limits on top.
+
+docs: the restore option does not bring back an app schedule. After a Modbus takeover the app shows
+  Self-consumption, and writing 16 or 20 to 10064 did not restore Dynamic Tariff Mode (fw
+  1.0.19.16); 10064 kept reading 16/20 either way.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+### Features
+
+- Configurable restore work mode, Dynamic Tariff mode 16, control read-back and watchdog service
+  ([`f15e7b6`](https://github.com/afewyards/anker-x1-ha/commit/f15e7b6061caf6b6c5e0d8d110b6f438525697dc))
+
+Switching Modbus Control off wrote a hard-coded 20 (App-managed). A unit the Anker app runs in
+  Dynamic Tariff Mode reports 16 on fw 1.0.19.16, so handing it back as 20 is not the mode it came
+  from. The restore mode is now an option (default 20, unchanged behaviour) and 16 is a known work
+  mode.
+
+The holding registers a caller needs to verify a write are exposed read-only (work mode 10064,
+  setpoint 10071, watchdog 10080) plus a last-successful-poll timestamp: battery_power is not a
+  reliable echo while charging on AC-coupled units. A set_watchdog service writes 10080 within
+  30-3600 s.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+- Disable the control entities by default
+  ([`38ba487`](https://github.com/afewyards/anker-x1-ha/commit/38ba4870e1c695a92db08101f0b5f6e2e337be41))
+
+The switch, setpoint, work mode and export/import limit entities write to the inverter. A read-only
+  install had to disable all seven by hand to rule out an accidental tap from a dashboard or a voice
+  assistant. Existing installs keep their current registry state.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+
 ## v0.5.2 (2026-08-26)
 
 ### Bug Fixes

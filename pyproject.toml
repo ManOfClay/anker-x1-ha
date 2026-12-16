@@ -7,7 +7,7 @@
 # part of each `git merge upstream/main`, then the release job derives the
 # published version as `<upstream_version>.<fork revision>` — see
 # tools/fork_release.py for why that shape and not `+fork.N`.
-upstream_version = "0.5.2"
+upstream_version = "0.9.1"
 
 # Python Semantic Release used to own the version here. It cannot express a
 # four-segment version: it derives a strict three-segment SemVer from

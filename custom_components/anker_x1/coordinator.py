@@ -11,10 +11,16 @@ Block A  read_input_registers(10000, count=40)  → addresses 10000-10039
 Block B  read_input_registers(10090, count=43)  → addresses 10090-10132
          (10100-10111 = PCS serial, used when 10750 is unavailable)
 Block C  read_input_registers(10156, count=60)  → addresses 10156-10215
-Block D  read_input_registers(10750, count=8)   → addresses 10750-10757  (serial, read once)
+Block G  read_input_registers(10224, count=26)  → addresses 10224-10249  (backup power, module count)
+Block F  read_input_registers(10258, count=8)   → addresses 10258-10265  (battery lifetime totals)
+Block D  read_input_registers(10750, count=10)  → addresses 10750-10759  (serial, read once)
 Block E  read_holding_registers(10060, count=21) → addresses 10060-10080  (work_mode, export/import power limit control)
 Block H  read_input_registers(10253, count=1)   → address  10253          (battery pack voltage)
 Block M  read_input_registers(10620, count=47)  → addresses 10620-10666  (external meter)
+
+Every Modbus read costs ~50 ms whatever its size, so the fast tier (A, C, G, M)
+is read every poll and the slow tier (B, E, F, H) at most every
+SLOW_POLL_INTERVAL_S, or on the poll after a write. D is read once.
 
 Blocks D, H and M are optional: not every model implements them. They go
 through `read_optional`. At a 1 s scan interval, re-probing a dead register
@@ -38,23 +44,29 @@ import asyncio
 import logging
 from contextlib import asynccontextmanager
 from datetime import timedelta
+from time import monotonic
 from typing import Any, AsyncIterator
 
 from pymodbus.client import AsyncModbusTcpClient
 
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
+from homeassistant.util import dt as dt_util
 
 from .const import (
     BATTERY_MODULE_KWH,
     BATTERY_STATUS,
     DEFAULT_PV_CONNECTED,
+    DEFAULT_RESTORE_WORK_MODE,
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
     MAX_CHARGE_W,
     MAX_DISCHARGE_W,
-    WORK_MODE_APP,
+    MAX_WATCHDOG_S,
+    MIN_WATCHDOG_S,
+    SLOW_POLL_INTERVAL_S,
+    WATCHDOG_REGISTER,
     WORK_MODE_VPP,
 )
 from .modbus_client import (
@@ -62,9 +74,12 @@ from .modbus_client import (
     OptionalBlocks,
     decode_i16,
     decode_i32_le,
+    decode_meter_voltages,
+    decode_serial,
     decode_string_lowbyte,
     decode_u16,
     decode_u32_le,
+    energy_gain,
     guarded_call,
     le_words,
     read_optional,
@@ -83,8 +98,9 @@ class AnkerX1Coordinator(DataUpdateCoordinator[dict[str, Any]]):
         host: str,
         port: int,
         slave: int,
-        scan_interval: int = DEFAULT_SCAN_INTERVAL,
+        scan_interval: float = DEFAULT_SCAN_INTERVAL,
         pv_connected: bool = DEFAULT_PV_CONNECTED,
+        restore_work_mode: int = DEFAULT_RESTORE_WORK_MODE,
     ) -> None:
         super().__init__(
             hass,
@@ -96,6 +112,11 @@ class AnkerX1Coordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._port = port
         self._slave = slave
         self.pv_connected: bool = pv_connected
+        # Work mode written when Modbus Control is switched off (see const.py).
+        self.restore_work_mode: int = restore_work_mode
+        # Setpoint bounds from the nameplate registers; updated every poll.
+        self.max_charge_w: int = MAX_CHARGE_W
+        self.max_discharge_w: int = MAX_DISCHARGE_W
 
         self._client: AsyncModbusTcpClient = AsyncModbusTcpClient(
             host=host,
@@ -110,14 +131,16 @@ class AnkerX1Coordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.model: str | None = None
         self.sw_version: str | None = None
 
-        # Last good inverter temperature -- see the 10156 decode for why.
-        self._last_temperature: float | None = None
-
         # Optional-register state: 10750 is probed at most once. Every other
         # optional block is tracked by OptionalBlocks, which retires one only
         # after repeated CONSECUTIVE timeouts and re-probes it later.
         self._serial_probe_done: bool = False
         self._optional: OptionalBlocks = OptionalBlocks()
+
+        # Last slow-tier registers (B, E, F, H) and when they were read.
+        self._slow: tuple[list[int], list[int], list[int], list[int] | None] | None = None
+        self._slow_read_at: float | None = None
+        self._poll_started: float = hass.loop.time()
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -133,6 +156,7 @@ class AnkerX1Coordinator(DataUpdateCoordinator[dict[str, Any]]):
         reporting ``connected``, so :meth:`_ensure_connected` is no help.
         A fresh connection restarts the transaction counter; nothing else does.
         """
+        self._slow_read_at = None
         try:
             self._client.close()
         except Exception:  # noqa: BLE001 — best-effort teardown, never mask the real error
@@ -218,13 +242,50 @@ class AnkerX1Coordinator(DataUpdateCoordinator[dict[str, Any]]):
     # DataUpdateCoordinator hook
     # ------------------------------------------------------------------
 
+    @callback
+    def _schedule_refresh(self) -> None:
+        """Tick sub-second intervals evenly from the start of the last poll.
+
+        The stock scheduler floors loop time to the whole second, so a deadline
+        shorter than a second lands in the past or bunches up.
+        """
+        interval = self.update_interval
+        if interval is None or interval.total_seconds() >= 1:
+            super()._schedule_refresh()
+            return
+        if self.config_entry and self.config_entry.pref_disable_polling:
+            return
+        self._async_unsub_refresh()
+        self._unsub_refresh = self.hass.loop.call_at(
+            self._poll_started + interval.total_seconds(),
+            self._start_refresh,
+        ).cancel
+
+    @callback
+    def _start_refresh(self) -> None:
+        if self.config_entry:
+            self.config_entry.async_create_background_task(
+                self.hass,
+                self._handle_refresh_interval(),
+                name=f"{self.name} - {self.config_entry.title} - refresh",
+                eager_start=True,
+            )
+        else:
+            self.hass.async_create_background_task(
+                self._handle_refresh_interval(),
+                name=f"{self.name} - refresh",
+                eager_start=True,
+            )
+
     async def _async_update_data(self) -> dict[str, Any]:
         """Fetch all live data from the inverter in one polling cycle."""
+        self._poll_started = self.hass.loop.time()
         async with self._reconnect_on_transport_error(), self._lock:
             await self._ensure_connected()
 
             # ----------------------------------------------------------
-            # Block A: input registers 10000-10039  (count=40)
+            # Fast tier (A, C, G; M is read last), every poll. Block A: input registers
+            # 10000-10039  (count=40)
             # ----------------------------------------------------------
             rr_a = await self._client.read_input_registers(
                 10000, count=40, **self._unit_kwargs
@@ -232,17 +293,6 @@ class AnkerX1Coordinator(DataUpdateCoordinator[dict[str, Any]]):
             if rr_a.isError():
                 raise UpdateFailed(f"Block A read failed: {rr_a}")
             a = rr_a.registers  # index 0 = address 10000
-
-            # ----------------------------------------------------------
-            # Block B: input registers 10090-10132  (count=43)
-            #   10132 output_mode  u16  (diagnostic)
-            # ----------------------------------------------------------
-            rr_b = await self._client.read_input_registers(
-                10090, count=43, **self._unit_kwargs
-            )
-            if rr_b.isError():
-                raise UpdateFailed(f"Block B read failed: {rr_b}")
-            b = rr_b.registers  # index 0 = address 10090
 
             # ----------------------------------------------------------
             # Block C: input registers 10156-10215  (count=60)
@@ -253,51 +303,6 @@ class AnkerX1Coordinator(DataUpdateCoordinator[dict[str, Any]]):
             if rr_c.isError():
                 raise UpdateFailed(f"Block C read failed: {rr_c}")
             c = rr_c.registers  # index 0 = address 10156
-
-            # ----------------------------------------------------------
-            # Block D: serial string 10750-10757. Read-once identity data, so
-            # probe it a single time whatever the outcome; units that do not
-            # implement it fall back to 10100 in the Block B decode below.
-            # ----------------------------------------------------------
-            if self.serial is None and not self._serial_probe_done:
-                self._serial_probe_done = True
-                serial_read = await read_optional(
-                    self._client.read_input_registers,
-                    10750,
-                    count=8,
-                    **self._unit_kwargs,
-                )
-                if serial_read.registers is not None:
-                    self.serial = decode_string_lowbyte(serial_read.registers) or None
-                else:
-                    _LOGGER.debug(
-                        "Serial register 10750 unavailable on %s:%s; using 10100",
-                        self._host,
-                        self._port,
-                    )
-
-            # ----------------------------------------------------------
-            # Block E: holding registers 10060-10080  (work_mode, export/
-            # import power limit control)
-            # ----------------------------------------------------------
-            rr_e = await self._client.read_holding_registers(
-                10060, count=21, **self._unit_kwargs
-            )
-            if rr_e.isError():
-                raise UpdateFailed(f"Block E read failed: {rr_e}")
-            e = rr_e.registers  # index 0 = address 10060
-
-            # ----------------------------------------------------------
-            # Block F: battery daily + lifetime energy 10258-10265 (count=8)
-            #   10262 total charge energy u32, 10264 total discharge u32
-            #   (lifetime, monotonic — daily values are derived in HA)
-            # ----------------------------------------------------------
-            rr_f = await self._client.read_input_registers(
-                10258, count=8, **self._unit_kwargs
-            )
-            if rr_f.isError():
-                raise UpdateFailed(f"Block F read failed: {rr_f}")
-            f = rr_f.registers  # index 0 = address 10258
 
             # ----------------------------------------------------------
             # Block G: PCS backup/EPS + battery config 10224-10249 (count=26)
@@ -312,19 +317,81 @@ class AnkerX1Coordinator(DataUpdateCoordinator[dict[str, Any]]):
             g = rr_g.registers  # index 0 = address 10224
 
             # ----------------------------------------------------------
-            # Block H: battery pack voltage 10253  (optional: not all units
-            # implement this register, so a failure here must not sink the
-            # rest of the poll)
+            # Block D: serial string 10750-10759. Read-once identity data, so
+            # probe it a single time whatever the outcome; units that do not
+            # implement it fall back to 10100 in the Block B decode below.
             # ----------------------------------------------------------
-            h = await self._read_optional_block("H", 10253, 1)  # index 0 = address 10253
+            if self.serial is None and not self._serial_probe_done:
+                self._serial_probe_done = True
+                serial_read = await read_optional(
+                    self._client.read_input_registers,
+                    10750,
+                    count=10,
+                    **self._unit_kwargs,
+                )
+                if serial_read.registers is not None:
+                    self.serial = decode_serial(serial_read.registers) or None
+                else:
+                    _LOGGER.debug(
+                        "Serial register 10750 unavailable on %s:%s; using 10100",
+                        self._host,
+                        self._port,
+                    )
+
+            # ----------------------------------------------------------
+            # Slow tier: identity, control registers and lifetime totals,
+            # re-read at most every SLOW_POLL_INTERVAL_S and after any write.
+            # ----------------------------------------------------------
+            if (
+                self._slow_read_at is None
+                or monotonic() - self._slow_read_at >= SLOW_POLL_INTERVAL_S
+            ):
+                # Block B: input registers 10090-10132  (count=43)
+                #   10132 output_mode  u16  (diagnostic)
+                rr_b = await self._client.read_input_registers(
+                    10090, count=43, **self._unit_kwargs
+                )
+                if rr_b.isError():
+                    raise UpdateFailed(f"Block B read failed: {rr_b}")
+
+                # Block E: holding registers 10060-10080  (work_mode, export/
+                # import power limit control)
+                rr_e = await self._client.read_holding_registers(
+                    10060, count=21, **self._unit_kwargs
+                )
+                if rr_e.isError():
+                    raise UpdateFailed(f"Block E read failed: {rr_e}")
+
+                # Block F: battery energy totals 10258-10265 (count=8)
+                #   10262 total charge energy u32, 10264 total discharge u32
+                #   (lifetime, monotonic — daily values are derived in HA)
+                rr_f = await self._client.read_input_registers(
+                    10258, count=8, **self._unit_kwargs
+                )
+                if rr_f.isError():
+                    raise UpdateFailed(f"Block F read failed: {rr_f}")
+
+                # Block H: battery pack voltage 10253  (optional: not all units
+                # implement this register, so a failure here must not sink the
+                # rest of the poll)
+                h = await self._read_optional_block("H", 10253, 1)
+
+                self._slow = (rr_b.registers, rr_e.registers, rr_f.registers, h)
+                self._slow_read_at = monotonic()
+            b, e, f, h = self._slow  # index 0 = 10090 / 10060 / 10258 / 10253
 
             # ----------------------------------------------------------
             # Block M: input registers 10620-10666 (count=47) — external
-            # CHINT 3-phase meter. Optional read (like Block H): not every
+            # CHINT 3-phase meter. Read last: optional (like Block H), and a timeout drops the socket: not every
             # unit has a meter connected, so a failure here must not sink
             # the rest of the poll.
             # ----------------------------------------------------------
             m = await self._read_optional_block("M", 10620, 47)  # index 0 = address 10620
+
+            # 10112-10117  sw_version  string(6 regs). Decoded every poll: the
+            # energy gain depends on it and an OTA can change it at runtime.
+            self.sw_version = decode_string_lowbyte(b[22:28]) or self.sw_version
+            gain = energy_gain(self.sw_version)
 
             # ----------------------------------------------------------
             # Decode Block A (base address 10000)
@@ -336,13 +403,9 @@ class AnkerX1Coordinator(DataUpdateCoordinator[dict[str, Any]]):
             # 10002-10003  pv_power  i32  (internal only -- feeds total_pv for the
             # inverter_loss balance below; not exposed as a sensor)
             pv_power: int = decode_i32_le(a[2:4])
-            # 10004-10005  third_party_pv  i32  (W) -- PV the X1 does not own:
-            # a separate AC-coupled array the unit sees via the meter/CT.
-            # Exposed as the `third_party_pv_power` sensor AND folded into
-            # total_pv for the inverter_loss balance below. Deliberately NOT
-            # pinned to 0 when pv_connected is False: that option describes the
-            # X1's own DC strings, and an AC-coupled install is exactly the
-            # case where this register carries the real reading.
+            # 10004-10005  third_party_pv  i32  (internal only -- externally-metered
+            # 3rd-party PV, W; feeds total_pv for the inverter_loss balance below;
+            # not exposed as a sensor)
             third_party_pv: int = decode_i32_le(a[4:6])
             # 10006-10007  ac_active_power  i32  (internal only -- feeds the
             # AC-coupled charge-power correction below; not exposed as a sensor)
@@ -357,40 +420,19 @@ class AnkerX1Coordinator(DataUpdateCoordinator[dict[str, Any]]):
             soc: int = decode_u16(a[14])
             # 10015  soh  u16  (%)
             soh: int = decode_u16(a[15])
-            # 10016-10017  pv_energy_today  u32  (raw /100 kWh)
-            pv_energy_today: float = decode_u32_le(a[16:18]) / 100.0
-            # 10018-10019  pv_energy_total  u32  (raw /100 kWh)
-            pv_energy_total: float = decode_u32_le(a[18:20]) / 100.0
-            # 10020-10021  battery_charge_energy  u32  (raw /100 kWh, DAILY)
-            # The device resets this on its own clock -- ground-truthed
-            # 2026-09-02 00:00:48 local, where it went 6.35 -> 0.00 while
-            # 10022 held at 259.68. Read natively instead of deriving it from
-            # the lifetime total: the device's day boundary is authoritative
-            # and does not depend on HA's timezone or uptime.
-            battery_charge_energy: float = decode_u32_le(a[20:22]) / 100.0
-            # 10022-10023  battery_charge_total  u32  (raw /100 kWh, lifetime)
-            battery_charge_total: float = decode_u32_le(a[22:24]) / 100.0
-            # 10024-10025  load_energy_today  u32  (raw /100 kWh, DAILY)
-            # House consumption as energy; only load_power existed before.
-            # 10026 carries the same value and resets with it, so this
-            # firmware has no lifetime load total -- see the note at 10030.
-            load_energy_today: float = decode_u32_le(a[24:26]) / 100.0
-            # 10030-10031  grid_bought_total  u32  (raw /100 kWh)
-            # NOTE: gain is /100, same as every other energy reg here — the
-            # official spec's "gain 10" column is wrong for energy on fw 1.0.16.
+            # 10016-10017  pv_energy_today  u32  (raw / gain kWh)
+            pv_energy_today: float = decode_u32_le(a[16:18]) / gain
+            # 10018-10019  pv_energy_total  u32  (raw / gain kWh)
+            pv_energy_total: float = decode_u32_le(a[18:20]) / gain
+            # 10022-10023  battery_charge_total  u32  (raw / gain kWh, lifetime)
+            battery_charge_total: float = decode_u32_le(a[22:24]) / gain
+            # 10030-10031  grid_bought_total  u32  (raw / gain kWh)
+            # NOTE: energy gain is /100 on fw 1.0.16.1 / 1.0.17.8 / 1.0.19.16
+            # and /10 on 1.0.18.x (the official spec's "gain 10").
             # Ground-truthed 2026-07-09: raw 666 = 6.66 kWh (not 66.6).
-            # NOTE: these are DAILY counters despite both the key name and the
-            # spec, which calls 10030/10034 "Total Purchased/Feed-in Energy".
-            # Ground-truthed across the 2026-09-02 00:00:48 rollover: 10030
-            # went 0.30 -> 0.00 and 10034 69.67 -> 0.00, while the genuine
-            # lifetime registers 10018 and 10022 held. 10028/10032, the spec's
-            # "Daily" variants, carry bit-identical values and reset with them,
-            # so they add nothing and are deliberately not decoded. The keys
-            # keep the `_total` suffix only because renaming them would change
-            # the entity_id of every existing install.
-            grid_bought_total: float = decode_u32_le(a[30:32]) / 100.0
-            # 10034-10035  grid_fed_in_total  u32  (raw /100 kWh)
-            grid_fed_in_total: float = decode_u32_le(a[34:36]) / 100.0
+            grid_bought_total: float = decode_u32_le(a[30:32]) / gain
+            # 10034-10035  grid_fed_in_total  u32  (raw / gain kWh)
+            grid_fed_in_total: float = decode_u32_le(a[34:36]) / gain
             # 10036-10037  rechargeable_power  i32  (W)
             rechargeable_power: int = decode_i32_le(a[36:38])
             # 10038-10039  dischargeable_power  i32  (W)
@@ -407,38 +449,17 @@ class AnkerX1Coordinator(DataUpdateCoordinator[dict[str, Any]]):
             # installs that already identify by that serial.
             if self.serial is None:
                 self.serial = decode_string_lowbyte(b[10:22]) or None  # 10100-10111
-            # 10112-10117  sw_version  string(6 regs)
-            if self.sw_version is None:
-                self.sw_version = decode_string_lowbyte(b[22:28])  # 10112-10117
-            # 10124-10125  rated_power  i32  (W) — the nameplate Pn, 12000 on
-            # the X1-H12K-T. Static, so a diagnostic sensor costs one recorder
-            # row for the life of the install.
-            rated_power: int = decode_i32_le(b[34:36])
-            # 10126-10127  max_active_power  i32  (W) — the ceiling the PCS
-            # will actually regulate to; equals Pn on this unit.
-            max_active_power: int = decode_i32_le(b[36:38])
             # 10132  output_mode  u16  (0=L/N, 1=L1/L2/L3/N)
             output_mode: int = decode_u16(b[42])
+            # 10124 rated power, 10126 max active power (u32, W)
+            self.max_charge_w = decode_u32_le(b[34:36]) or MAX_CHARGE_W
+            self.max_discharge_w = decode_u32_le(b[36:38]) or MAX_DISCHARGE_W
 
             # ----------------------------------------------------------
             # Decode Block C (base address 10156)
             # ----------------------------------------------------------
             # 10156  inverter_temperature  i16  (/10 °C)
-            # The firmware intermittently reports 0x0000 here -- ~30% of reads
-            # (9 of 29), ground-truthed 2026-08-14 on fw 1.0.16.1 -- while every
-            # other register in the SAME response stays valid (PV voltage, PV
-            # power). That rules out a corrupt response or framing desync and
-            # points at a read-during-update race inside the device. Hold the
-            # last good value instead of letting the sensor flap to 0 °C.
-            # Trade-off: a genuine 0.0 °C reading is indistinguishable from the
-            # glitch and would also be held. Implausible for a running
-            # inverter's internal temperature, and preferable to the flapping.
-            raw_temperature = decode_i16(c[0])
-            if raw_temperature != 0:
-                self._last_temperature = raw_temperature / 10.0
-            # None until the first good read -> sensor is "unavailable" rather
-            # than reporting a fabricated 0 °C.
-            inverter_temperature: float | None = self._last_temperature
+            inverter_temperature: float = decode_i16(c[0]) / 10.0
             # PV strings: the official map (protocol V1.0.0 p.11) exposes
             # Voltage + Current per string ONLY -- 8 strings packed 2 registers
             # apart from 10167 -- with NO per-string power register. Derive
@@ -472,18 +493,18 @@ class AnkerX1Coordinator(DataUpdateCoordinator[dict[str, Any]]):
             import_limit_mode: int = decode_u16(e[17])
             # 10078-10079  import_limit_value  u32  (W when mode=2, % when mode=1)
             import_limit_value: int = decode_u32_le(e[18:20])
+            # 10071-10072  battery power setpoint  i32  (W, + discharge / - charge)
+            # Read back so a caller can verify a write landed: battery_power is
+            # not a reliable echo while charging on AC-coupled units.
+            battery_setpoint: int = decode_i32_le(e[11:13])
+            # 10080  comms watchdog  u16  (seconds)
+            watchdog_s: int = decode_u16(e[20])
 
             # ----------------------------------------------------------
-            # Decode Block F (base address 10258) — daily + lifetime discharge
+            # Decode Block F (base address 10258) — lifetime discharge total
+            # 10264-10265 = f[6:8]
             # ----------------------------------------------------------
-            # 10260-10261 = f[2:4]  battery_discharge_energy  u32  (DAILY)
-            # The only native daily discharge on the device; the plant-level
-            # table at 10016-10034 has no equivalent. Block F was already read
-            # in full and three of its four values thrown away: 10258 and
-            # 10262 duplicate 10020 and 10022 bit for bit.
-            battery_discharge_energy: float = decode_u32_le(f[2:4]) / 100.0
-            # 10264-10265 = f[6:8]  lifetime discharge total
-            battery_discharge_total: float = decode_u32_le(f[6:8]) / 100.0
+            battery_discharge_total: float = decode_u32_le(f[6:8]) / gain
 
             # Block G decode (base 10224) — backup active power 10233 = g[9:11]
             backup_power: int = decode_i32_le(g[9:11])
@@ -514,9 +535,9 @@ class AnkerX1Coordinator(DataUpdateCoordinator[dict[str, Any]]):
             meter_comm_status: int | None = decode_u16(m[11]) if m else None  # 10631
             meter_ok: bool = m is not None and meter_comm_status == 0
 
-            meter_voltage_a: float | None = decode_u16(m[12]) / 10.0 if meter_ok else None   # 10632
-            meter_voltage_b: float | None = decode_u16(m[13]) / 10.0 if meter_ok else None   # 10633
-            meter_voltage_c: float | None = decode_u16(m[14]) / 10.0 if meter_ok else None   # 10634
+            meter_voltage_a, meter_voltage_b, meter_voltage_c = (
+                decode_meter_voltages(m[12:15]) if meter_ok else (None, None, None)       # 10632-10634
+            )
             meter_current_a: float | None = decode_u16(m[15]) / 100.0 if meter_ok else None  # 10635
             meter_current_b: float | None = decode_u16(m[16]) / 100.0 if meter_ok else None  # 10636
             meter_current_c: float | None = decode_u16(m[17]) / 100.0 if meter_ok else None  # 10637
@@ -614,19 +635,11 @@ class AnkerX1Coordinator(DataUpdateCoordinator[dict[str, Any]]):
             "usable_pv_power": total_pv_power,
             "pv1_power": pv1_power,
             "pv2_power": pv2_power,
-            # 3rd-party PV (reg 10004): a separate array the X1 does not own,
-            # seen via the meter/CT. Independent of pv_connected, so it is not
-            # pinned to 0 on AC-coupled units.
-            "third_party_pv_power": third_party_pv,
             # Energy totals (kWh, float)
             "pv_energy_today": pv_energy_today,
             "pv_energy_total": pv_energy_total,
             "battery_charge_total": battery_charge_total,
             "battery_discharge_total": battery_discharge_total,
-            # Native daily energy, straight off the device's own day boundary.
-            "battery_charge_energy": battery_charge_energy,
-            "battery_discharge_energy": battery_discharge_energy,
-            "load_energy_today": load_energy_today,
             "grid_bought_total": grid_bought_total,
             "grid_fed_in_total": grid_fed_in_total,
             # Status enums (raw int)
@@ -638,18 +651,31 @@ class AnkerX1Coordinator(DataUpdateCoordinator[dict[str, Any]]):
             "export_limit_value": export_limit_value,
             "import_limit_mode": import_limit_mode,
             "import_limit_value": import_limit_value,
+            # Control read-back (holding registers, Block E)
+            "battery_setpoint": battery_setpoint,
+            "watchdog_s": watchdog_s,
             # Meter block (external CHINT 3-phase meter; None when not present
             # or not communicating — see meter_ok gating above)
             "meter_comm_status": meter_comm_status,
             "meter_type": meter_type,
             "meter_total_power": meter_total_power,
-            # Nameplate (static, read from Block B on every poll)
-            "rated_power": rated_power,
-            "max_active_power": max_active_power,
+            "meter_voltage_a": meter_voltage_a,
+            "meter_voltage_b": meter_voltage_b,
+            "meter_voltage_c": meter_voltage_c,
+            "meter_current_a": meter_current_a,
+            "meter_current_b": meter_current_b,
+            "meter_current_c": meter_current_c,
+            "meter_power_a": meter_power_a,
+            "meter_power_b": meter_power_b,
+            "meter_power_c": meter_power_c,
+            "meter_power_factor": meter_power_factor,
+            "meter_frequency": meter_frequency,
             # Device identity (str)
             "model": self.model or "",
             "serial": self.serial or "",
             "sw_version": self.sw_version or "",
+            # Wall-clock time of this successful poll, for link-freshness checks
+            "last_poll": dt_util.utcnow(),
         }
 
     # ------------------------------------------------------------------
@@ -671,22 +697,6 @@ class AnkerX1Coordinator(DataUpdateCoordinator[dict[str, Any]]):
         )
 
     # ------------------------------------------------------------------
-    # Live hardware power limits (reg 10036 / 10038), const.py fallback
-    # ------------------------------------------------------------------
-
-    @property
-    def max_charge_w(self) -> int:
-        """Max charge power the inverter currently allows (W, positive)."""
-        v = (self.data or {}).get("rechargeable_power")
-        return v if isinstance(v, int) and v > 0 else MAX_CHARGE_W
-
-    @property
-    def max_discharge_w(self) -> int:
-        """Max discharge power the inverter currently allows (W, positive)."""
-        v = (self.data or {}).get("dischargeable_power")
-        return v if isinstance(v, int) and v > 0 else MAX_DISCHARGE_W
-
-    # ------------------------------------------------------------------
     # Control methods (all serialised; refresh coordinator after write)
     # ------------------------------------------------------------------
 
@@ -694,11 +704,17 @@ class AnkerX1Coordinator(DataUpdateCoordinator[dict[str, Any]]):
         """Set battery charge/discharge power target via VPP work mode.
 
         Positive watts = discharge, negative watts = charge. Clamped to the
-        inverter's live limits (reg 10036/10038), falling back to the const.py
-        defaults if those reads are unavailable.
+        nameplate rated / max active power; the BMS enforces its own limits on
+        top.
+
+        Not clamped to the live headroom registers (10036/10038): in VPP mode
+        they follow the CURRENT command (10036 read 40 W with the setpoint at
+        0 W), which would make every charge command after an idle one
+        impossible.
         """
         watts = max(-self.max_charge_w, min(self.max_discharge_w, watts))
         async with self._lock:
+            self._slow_read_at = None
             await self._ensure_connected()
             # Switch to VPP/3rd-party mode first.
             wr = await self._guarded(
@@ -719,6 +735,7 @@ class AnkerX1Coordinator(DataUpdateCoordinator[dict[str, Any]]):
     async def async_set_work_mode(self, value: int) -> None:
         """Write a work-mode code to holding register 10064."""
         async with self._lock:
+            self._slow_read_at = None
             await self._ensure_connected()
             wr = await self._guarded(self._client.write_register, 10064, value, **self._unit_kwargs)
             if wr.isError():
@@ -728,6 +745,7 @@ class AnkerX1Coordinator(DataUpdateCoordinator[dict[str, Any]]):
     async def async_set_export_limit_mode(self, mode: int) -> None:
         """Write the export power limit control mode to holding register 10074."""
         async with self._lock:
+            self._slow_read_at = None
             await self._ensure_connected()
             wr = await self._guarded(self._client.write_register, 10074, mode, **self._unit_kwargs)
             if wr.isError():
@@ -737,6 +755,7 @@ class AnkerX1Coordinator(DataUpdateCoordinator[dict[str, Any]]):
     async def async_set_export_limit_value(self, value: int) -> None:
         """Write the export power limit value as signed 32-bit LE at 10075."""
         async with self._lock:
+            self._slow_read_at = None
             await self._ensure_connected()
             wr = await self._guarded(
                 self._client.write_registers,
@@ -749,6 +768,7 @@ class AnkerX1Coordinator(DataUpdateCoordinator[dict[str, Any]]):
     async def async_set_import_limit_mode(self, mode: int) -> None:
         """Write the import power limit control mode to holding register 10077."""
         async with self._lock:
+            self._slow_read_at = None
             await self._ensure_connected()
             wr = await self._guarded(self._client.write_register, 10077, mode, **self._unit_kwargs)
             if wr.isError():
@@ -758,6 +778,7 @@ class AnkerX1Coordinator(DataUpdateCoordinator[dict[str, Any]]):
     async def async_set_import_limit_value(self, value: int) -> None:
         """Write the import power limit value as signed 32-bit LE at 10078."""
         async with self._lock:
+            self._slow_read_at = None
             await self._ensure_connected()
             wr = await self._guarded(
                 self._client.write_registers,
@@ -772,8 +793,14 @@ class AnkerX1Coordinator(DataUpdateCoordinator[dict[str, Any]]):
         await self.async_set_work_mode(WORK_MODE_VPP)
 
     async def async_restore(self) -> None:
-        """Clear power setpoint and hand control back to the app."""
+        """Clear power setpoint and hand control back to the app.
+
+        Writes the configured restore work mode (option, default App-managed
+        20). That does not bring back the app's Dynamic Tariff schedule; only
+        selecting it in the app does.
+        """
         async with self._lock:
+            self._slow_read_at = None
             await self._ensure_connected()
             # Clear the power setpoint (write 0,0 to 10071).
             wr = await self._guarded(
@@ -782,13 +809,32 @@ class AnkerX1Coordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
             if wr.isError():
                 raise RuntimeError(f"Failed to clear power setpoint: {wr}")
-            # Switch back to app-managed mode.
+            # Switch back to the configured restore mode.
             wr2 = await self._guarded(
                 self._client.write_register,
-                10064, WORK_MODE_APP, **self._unit_kwargs
+                10064, self.restore_work_mode, **self._unit_kwargs
             )
             if wr2.isError():
-                raise RuntimeError(f"Failed to restore app-managed mode: {wr2}")
+                raise RuntimeError(
+                    f"Failed to restore work mode {self.restore_work_mode}: {wr2}"
+                )
+        await self.async_request_refresh()
+
+    async def async_set_watchdog(self, seconds: int) -> None:
+        """Write the comms watchdog timeout (seconds) to holding register 10080."""
+        if not MIN_WATCHDOG_S <= seconds <= MAX_WATCHDOG_S:
+            raise ValueError(
+                f"Watchdog must be {MIN_WATCHDOG_S}-{MAX_WATCHDOG_S} s, got {seconds}"
+            )
+        async with self._lock:
+            self._slow_read_at = None
+            await self._ensure_connected()
+            wr = await self._guarded(
+                self._client.write_register,
+                WATCHDOG_REGISTER, seconds, **self._unit_kwargs
+            )
+            if wr.isError():
+                raise RuntimeError(f"Failed to write watchdog {seconds}: {wr}")
         await self.async_request_refresh()
 
     # ------------------------------------------------------------------

@@ -233,6 +233,14 @@ def decode_i32_le(words: Sequence[int]) -> int:
     return value
 
 
+def decode_meter_voltages(words: Sequence[int]) -> tuple[float, float, float]:
+    """Decode three phase-voltage words; firmware differs between 0.1 V and 1 V units."""
+    # shortcut: a real sub-100 V brownout on 0.1 V firmware would read 10x high, upgrade if a per-firmware scale is known
+    scale = 10.0 if max(decode_u16(w) for w in words) >= 1000 else 1.0
+    a, b, c = (decode_u16(w) / scale for w in words)
+    return a, b, c
+
+
 # ---------------------------------------------------------------------------
 # String decoder
 # ---------------------------------------------------------------------------
@@ -255,6 +263,14 @@ def decode_string_lowbyte(words: Sequence[int]) -> str:
     return raw_bytes.decode("ascii", errors="replace").strip()
 
 
+def decode_serial(words: Sequence[int]) -> str:
+    """Decode the serial read at 10750; firmware 1.0.18.x starts it two registers later."""
+    words = list(words)
+    while words and words[0] == 0:
+        words.pop(0)
+    return decode_string_lowbyte(words)
+
+
 # ---------------------------------------------------------------------------
 # Encoder
 # ---------------------------------------------------------------------------
@@ -268,3 +284,9 @@ def le_words(signed_int: int) -> list[int]:
     """
     u = signed_int & 0xFFFFFFFF
     return [u & 0xFFFF, (u >> 16) & 0xFFFF]
+
+
+def energy_gain(sw_version: str | None) -> float:
+    """Raw counts per kWh for the energy accumulators; firmware differs."""
+    # shortcut: only 1.0.18.x is known to use 0.1 kWh counts (1.0.16.1, 1.0.17.8, 1.0.19.16 use 0.01), extend when other builds are reported
+    return 10.0 if (sw_version or "").startswith("1.0.18.") else 100.0

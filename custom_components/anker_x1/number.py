@@ -31,12 +31,16 @@ async def async_setup_entry(
 class AnkerX1Setpoint(CoordinatorEntity, NumberEntity):
     """Battery power setpoint control.
 
-    Negative values = charging, positive = discharging. The slider range
-    follows the inverter's live limits (reg 10036/10038) via the coordinator.
+    Negative values = charging, positive = discharging. The range is
+    the inverter's rated / max active power (10124/10126). The live headroom
+    registers (10036/10038) are not used: in VPP mode they track the current
+    command (40 W while idle at 0 W), which locks out any charge value.
     """
 
     _attr_has_entity_name = True
     _attr_name = "Battery Setpoint (− charge / + discharge)"
+    # Writes to the inverter: opt-in, so a read-only install can't be tapped by mistake.
+    _attr_entity_registry_enabled_default = False
     _attr_native_step = 100
     _attr_native_unit_of_measurement = UnitOfPower.WATT
     _attr_mode = NumberMode.SLIDER
@@ -46,8 +50,8 @@ class AnkerX1Setpoint(CoordinatorEntity, NumberEntity):
         "help": (
             "Requires 'Modbus Control' switch ON. "
             "Negative watts = charge, positive = discharge, 0 = idle. "
-            "Clamped to the inverter's live charge/discharge limits; "
-            "won't discharge at very low SOC."
+            "Range is the fixed maximum; the battery itself limits further "
+            "(e.g. won't discharge at very low SOC)."
         )
     }
 
@@ -59,12 +63,12 @@ class AnkerX1Setpoint(CoordinatorEntity, NumberEntity):
 
     @property
     def native_min_value(self) -> float:
-        """Most-negative setpoint = max charge power, from the live limit."""
+        """Return the charge limit, negated."""
         return float(-self.coordinator.max_charge_w)
 
     @property
     def native_max_value(self) -> float:
-        """Most-positive setpoint = max discharge power, from the live limit."""
+        """Return the discharge limit."""
         return float(self.coordinator.max_discharge_w)
 
     @property
@@ -86,6 +90,8 @@ class AnkerX1ExportLimitValue(CoordinatorEntity, NumberEntity):
 
     _attr_has_entity_name = True
     _attr_name = "Export Limit"
+    # Writes to the inverter: opt-in, so a read-only install can't be tapped by mistake.
+    _attr_entity_registry_enabled_default = False
     _attr_native_min_value = 0
     _attr_mode = NumberMode.BOX
     _attr_icon = "mdi:transmission-tower-export"
@@ -137,6 +143,8 @@ class AnkerX1ImportLimitValue(CoordinatorEntity, NumberEntity):
 
     _attr_has_entity_name = True
     _attr_name = "Import Limit"
+    # Writes to the inverter: opt-in, so a read-only install can't be tapped by mistake.
+    _attr_entity_registry_enabled_default = False
     _attr_native_min_value = 0
     _attr_mode = NumberMode.BOX
     _attr_icon = "mdi:transmission-tower-import"
