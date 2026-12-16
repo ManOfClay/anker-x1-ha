@@ -104,6 +104,7 @@ device page.
 | `battery_charge_energy` / `battery_discharge_energy` | kWh | **daily, resets at local midnight** (derived) |
 | `battery_charge_total` / `battery_discharge_total` | kWh | **lifetime** |
 | `pv_energy_today` / `pv_energy_total` | kWh | daily / lifetime |
+| `load_energy_today` | kWh | **daily** consumption energy (reg 10024), resets at midnight on the device's clock (fork addition) |
 | `grid_bought_total` / `grid_fed_in_total` | kWh | device counters (*Grid Bought/Fed-in*): **daily** on some firmware (seen on 1.0.16.1), **lifetime** on others (seen on 1.0.19.16). Both work as Energy dashboard grid sources (`total_increasing`) |
 | `grid_bought_energy` / `grid_fed_in_energy` | kWh | daily, reset at local midnight, on any firmware |
 | `plant_status` / `battery_status` | — | text enum |

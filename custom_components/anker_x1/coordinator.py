@@ -433,6 +433,12 @@ class AnkerX1Coordinator(DataUpdateCoordinator[dict[str, Any]]):
             pv_energy_total: float = decode_u32_le(a[18:20]) / gain
             # 10022-10023  battery_charge_total  u32  (raw / gain kWh, lifetime)
             battery_charge_total: float = decode_u32_le(a[22:24]) / gain
+            # 10024-10025  load_energy_today  u32  (raw / gain kWh, DAILY)
+            # Consumption as energy (fork addition). Resets at midnight on the
+            # device's own clock; 10026 carries the same value and resets with
+            # it on fw 1.0.16.1, so there is no lifetime load total to derive
+            # a daily value from.
+            load_energy_today: float = decode_u32_le(a[24:26]) / gain
             # 10030-10031  grid_bought_total  u32  (raw / gain kWh)
             # NOTE: energy gain is /100 on fw 1.0.16.1 / 1.0.17.8 / 1.0.19.16
             # and /10 on 1.0.18.x (the official spec's "gain 10").
@@ -664,6 +670,7 @@ class AnkerX1Coordinator(DataUpdateCoordinator[dict[str, Any]]):
             "pv_energy_today": pv_energy_today,
             "pv_energy_total": pv_energy_total,
             "battery_charge_total": battery_charge_total,
+            "load_energy_today": load_energy_today,
             "battery_discharge_total": battery_discharge_total,
             "grid_bought_total": grid_bought_total,
             "grid_fed_in_total": grid_fed_in_total,

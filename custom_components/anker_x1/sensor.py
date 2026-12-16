@@ -147,6 +147,15 @@ NUMERIC_SENSOR_DESCRIPTIONS: tuple[AnkerX1SensorEntityDescription, ...] = (
         device_class=SensorDeviceClass.ENERGY,
         state_class=SensorStateClass.TOTAL_INCREASING,
     ),
+    # Daily consumption energy (reg 10024, fork addition). Resets at midnight
+    # on the device's clock; TOTAL_INCREASING handles the drop to 0.
+    AnkerX1SensorEntityDescription(
+        key="load_energy_today",
+        name="Load Energy Today",
+        native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
+        device_class=SensorDeviceClass.ENERGY,
+        state_class=SensorStateClass.TOTAL_INCREASING,
+    ),
     AnkerX1SensorEntityDescription(
         key="battery_discharge_total",
         name="Battery Discharge Total",

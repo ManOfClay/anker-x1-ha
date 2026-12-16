@@ -93,6 +93,39 @@ def test_third_party_pv_sensor_description():
     assert found["state_class"] == "SensorStateClass.MEASUREMENT"
 
 
+# -- load_energy_today ------------------------------------------------------
+
+
+def _poll_load(coord, raw: int, sw: str) -> dict:
+    coord._client.values[10000] = _block(40, _24=raw & 0xFFFF, _25=raw >> 16)
+    raw_sw = sw.ljust(12, "\0").encode()
+    sw_regs = [raw_sw[i] | (raw_sw[i + 1] << 8) for i in range(0, 12, 2)]  # low byte first
+    coord._client.values[10090] = _block(43, **{f"_{22 + i}": r for i, r in enumerate(sw_regs[:6])})
+    return asyncio.run(coord._async_update_data())
+
+
+def test_load_energy_today_uses_the_firmware_energy_gain(coordinator_module, monkeypatch):
+    coord, _ = _make(coordinator_module, monkeypatch)
+    assert _poll_load(coord, 2254, "1.0.16.1")["load_energy_today"] == 22.54
+
+
+def test_load_energy_today_on_018_firmware(coordinator_module, monkeypatch):
+    coord, _ = _make(coordinator_module, monkeypatch)
+    assert _poll_load(coord, 2254, "1.0.18.8")["load_energy_today"] == 225.4
+
+
+def test_load_energy_today_sensor_description():
+    tree = ast.parse(SENSOR_PY.read_text())
+    keys = {
+        ast.unparse(k.value)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "AnkerX1SensorEntityDescription"
+        for k in node.keywords
+        if k.arg == "key"
+    }
+    assert "'load_energy_today'" in keys
+
+
 # -- re-adding a configured unit updates its address -------------------------
 
 
