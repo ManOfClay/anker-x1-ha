@@ -5,9 +5,12 @@
 [![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-ffdd00?logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/afewyards)
 
 > **Fork** of [afewyards/anker-x1-ha](https://github.com/afewyards/anker-x1-ha),
-> kept as close to upstream as possible. It only adds `PV3rd Party Power`
-> (register 10004) and holds the last good inverter temperature over the
-> firmware's 0-reads.
+> kept as close to upstream as possible. It only adds:
+> - `PV3rd Party Power` (register 10004), PV from a second array the X1 doesn't own
+> - `Load Energy Today` (register 10024)
+> - the last good inverter temperature is held over the firmware's 0-reads
+> - adding an already configured unit again updates its host / port / slave ID
+>   instead of aborting, e.g. to move it behind a Modbus proxy
 > Issues with the integration itself belong upstream — please report them
 > [there](https://github.com/afewyards/anker-x1-ha/issues).
 >
