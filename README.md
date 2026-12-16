@@ -85,6 +85,7 @@ device page.
 | `pv_power` | gross DC PV = `pv1_power` + `pv2_power` (0 with no DC PV) |
 | `usable_pv_power` | inverter's post-MPPT harvested PV total; ≤ `pv_power` at low irradiance |
 | `pv1_power` / `pv2_power` | per-string DC power (V × I) |
+| `third_party_pv_power` | shows as *PV3rd Party Power* — PV from a second array the X1 doesn't own, reported from the meter/CT (reg 10004); 0 without one. Not forced to 0 by *PV connected* (fork addition) |
 | `backup_power` | EPS / backup-port load |
 | `meter_total_power` | external CHINT meter total (only if a meter is wired) |
 | `meter_voltage_a/b/c`, `meter_current_a/b/c`, `meter_power_a/b/c`, `meter_power_factor`, `meter_frequency` | per-phase external meter readings (disabled by default). Voltage is reported in 0.1 V on fw 1.0.16.1 and in 1 V on 1.0.19.16; the integration handles both |

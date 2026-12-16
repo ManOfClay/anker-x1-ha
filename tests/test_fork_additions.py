@@ -1,0 +1,91 @@
+"""The fork's two additions on top of upstream, driven through the real coordinator.
+
+1. Inverter-temperature hold-over (register 10156): fw 1.0.16.1 intermittently
+   reports 0x0000 while the rest of the same response is valid (25 of 90 live
+   reads on 2026-12-16), so the coordinator holds the last good value.
+2. `third_party_pv_power` (register 10004-10005): exposed as a sensor and,
+   unlike the X1's own strings, not pinned to 0 when pv_connected is off.
+
+Upstream's tests/test_gridpv.py still asserts that the internal name
+`third_party_pv` is not a return key. That stays true -- the published key is
+`third_party_pv_power` -- and the file is left untouched to keep merges clean.
+
+Re-uses the Home Assistant stubs and fake Modbus client from
+test_tiered_polling.py.
+"""
+
+from __future__ import annotations
+
+import ast
+import asyncio
+from pathlib import Path
+
+from tests.test_tiered_polling import _make, coordinator_module  # noqa: F401
+
+SENSOR_PY = Path(__file__).resolve().parent.parent / "custom_components" / "anker_x1" / "sensor.py"
+
+
+def _block(count: int, **at: int) -> list[int]:
+    regs = [0] * count
+    for idx, value in at.items():
+        regs[int(idx.lstrip("_"))] = value
+    return regs
+
+
+def _poll(coord, temperature_raw: int, third_party_w: int = 0) -> dict:
+    lo, hi = third_party_w & 0xFFFF, (third_party_w >> 16) & 0xFFFF
+    coord._client.values[10156] = _block(60, _0=temperature_raw)
+    coord._client.values[10000] = _block(40, _4=lo, _5=hi)
+    return asyncio.run(coord._async_update_data())
+
+
+# -- temperature hold-over --------------------------------------------------
+
+
+def test_cold_start_zero_read_is_unknown_not_zero(coordinator_module, monkeypatch):
+    coord, _ = _make(coordinator_module, monkeypatch)
+    assert _poll(coord, 0)["inverter_temperature"] is None
+
+
+def test_zero_read_holds_last_good_temperature(coordinator_module, monkeypatch):
+    coord, _ = _make(coordinator_module, monkeypatch)
+    assert _poll(coord, 364)["inverter_temperature"] == 36.4
+    assert _poll(coord, 0)["inverter_temperature"] == 36.4
+    assert _poll(coord, 0)["inverter_temperature"] == 36.4
+    assert _poll(coord, 371)["inverter_temperature"] == 37.1
+
+
+def test_negative_temperature_is_not_treated_as_glitch(coordinator_module, monkeypatch):
+    coord, _ = _make(coordinator_module, monkeypatch)
+    assert _poll(coord, 0xFFF6)["inverter_temperature"] == -1.0  # i16 -10 -> -1.0 °C
+
+
+# -- 3rd-party PV -----------------------------------------------------------
+
+
+def test_third_party_pv_is_published(coordinator_module, monkeypatch):
+    coord, _ = _make(coordinator_module, monkeypatch)
+    assert _poll(coord, 364, third_party_w=319)["third_party_pv_power"] == 319
+
+
+def test_third_party_pv_survives_pv_connected_off(coordinator_module, monkeypatch):
+    coord, _ = _make(coordinator_module, monkeypatch)
+    coord.pv_connected = False
+    data = _poll(coord, 364, third_party_w=4100)
+    assert data["third_party_pv_power"] == 4100
+    assert data["pv_power"] == 0
+
+
+def test_third_party_pv_sensor_description():
+    tree = ast.parse(SENSOR_PY.read_text())
+    found = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "AnkerX1SensorEntityDescription":
+            kw = {k.arg: ast.unparse(k.value) for k in node.keywords}
+            if kw.get("key") == "'third_party_pv_power'":
+                found = kw
+    assert found, "third_party_pv_power sensor description missing"
+    assert found["name"] == "'PV3rd Party Power'"
+    assert found["native_unit_of_measurement"] == "UnitOfPower.WATT"
+    assert found["device_class"] == "SensorDeviceClass.POWER"
+    assert found["state_class"] == "SensorStateClass.MEASUREMENT"
