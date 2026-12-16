@@ -20,6 +20,8 @@ import ast
 import asyncio
 from pathlib import Path
 
+import pytest
+
 from tests.test_tiered_polling import _make, coordinator_module  # noqa: F401
 
 SENSOR_PY = Path(__file__).resolve().parent.parent / "custom_components" / "anker_x1" / "sensor.py"
@@ -89,3 +91,77 @@ def test_third_party_pv_sensor_description():
     assert found["native_unit_of_measurement"] == "UnitOfPower.WATT"
     assert found["device_class"] == "SensorDeviceClass.POWER"
     assert found["state_class"] == "SensorStateClass.MEASUREMENT"
+
+
+# -- re-adding a configured unit updates its address -------------------------
+
+
+class _Abort(Exception):
+    pass
+
+
+class _ConfigFlow:
+    def __init_subclass__(cls, **_kw):
+        pass
+
+    async def async_set_unique_id(self, unique_id):
+        self.unique_id = unique_id
+
+    def _abort_if_unique_id_configured(self, updates=None, **_kw):
+        self.abort_updates = updates
+        raise _Abort("already_configured")
+
+    def async_create_entry(self, **kw):
+        return {"type": "create_entry", **kw}
+
+    def async_show_form(self, **kw):
+        return {"type": "form", **kw}
+
+
+@pytest.fixture()
+def config_flow_module():
+    import importlib.util
+    import sys
+    import types
+
+    pkg_dir = SENSOR_PY.parent
+    saved = dict(sys.modules)
+
+    def stub(name, **attrs):
+        mod = types.ModuleType(name)
+        mod.__dict__.update(attrs)
+        sys.modules[name] = mod
+
+    stub("homeassistant")
+    stub(
+        "homeassistant.config_entries",
+        ConfigEntry=object,
+        ConfigFlow=_ConfigFlow,
+        ConfigFlowResult=dict,
+        OptionsFlow=object,
+    )
+    stub("homeassistant.const", CONF_HOST="host", CONF_PORT="port", CONF_SCAN_INTERVAL="scan_interval")
+    stub("homeassistant.core", HomeAssistant=object, callback=lambda f: f)
+    pkg = types.ModuleType("anker_x1_flow")
+    pkg.__path__ = [str(pkg_dir)]
+    sys.modules["anker_x1_flow"] = pkg
+    spec = importlib.util.spec_from_file_location("anker_x1_flow.config_flow", pkg_dir / "config_flow.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    yield module
+    sys.modules.clear()
+    sys.modules.update(saved)
+
+
+def test_readding_same_unit_updates_host_port_and_slave(config_flow_module, monkeypatch):
+    async def fake_validate(_hass, host, port, slave):
+        return {"serial": "TARH0EF131041057", "model": "X1-H12K-T"}
+
+    monkeypatch.setattr(config_flow_module, "_validate_connection", fake_validate)
+    flow = config_flow_module.AnkerX1ConfigFlow()
+    flow.hass = None
+    with pytest.raises(_Abort):
+        asyncio.run(flow.async_step_user({"host": "127.0.0.1", "port": 502, "slave": 1}))
+    assert flow.unique_id == "TARH0EF131041057"
+    assert flow.abort_updates == {"host": "127.0.0.1", "port": 502, "slave": 1}

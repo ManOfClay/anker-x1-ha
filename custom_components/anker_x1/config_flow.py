@@ -129,7 +129,13 @@ class AnkerX1ConfigFlow(ConfigFlow, domain=DOMAIN):
             else:
                 serial = device_info.get("serial") or f"{host}:{port}"
                 await self.async_set_unique_id(serial)
-                self._abort_if_unique_id_configured()
+                # Same unit already set up: take over the new address instead
+                # of refusing, e.g. to move it behind a Modbus proxy. The entry
+                # (and with it every entity and its history) is kept and
+                # reloaded with the new host/port/slave.
+                self._abort_if_unique_id_configured(
+                    updates={CONF_HOST: host, CONF_PORT: port, CONF_SLAVE: slave}
+                )
 
                 return self.async_create_entry(
                     title=f"Anker X1 ({host})",

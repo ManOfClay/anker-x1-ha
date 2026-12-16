@@ -15,7 +15,7 @@
       "cannot_connect": "Failed to connect to the X1 over Modbus TCP."
     },
     "abort": {
-      "already_configured": "This X1 is already configured."
+      "already_configured": "This X1 is already configured. Its host, port and slave ID have been updated to the values you entered."
     }
   },
   "options": {
